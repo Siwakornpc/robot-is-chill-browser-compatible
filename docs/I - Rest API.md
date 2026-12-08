@@ -66,6 +66,8 @@ Each endpoint returning dynamic data is limited to one request per IP every 3 se
 
 The Quart renderer in `web_api.py` can also be deployed as a separate service. Use `/render?mode=r&scene=baba%20is%20you` to receive the rendered image directly. Add `&fresh=1` to bypass the render cache and generate a fresh image. Tile mode with the exact scene `2` always bypasses the cache because it can render differently each time. Add `&share=1` to redirect to a public, timestamp-named image URL under `/renders/`, which can be used in an `<img>` element:
 
+Install its dependencies with `pip install -r api-requirements.txt`. This includes the shared renderer dependencies and Quart server packages. The optional `macrosia-glue` extension is excluded because it requires a Rust/MSVC build toolchain and is not required for standard renders. The render API refreshes the public macro catalog from the RIC API at startup and once per hour by default; set `MACRO_REFRESH_SECONDS` to change the interval or `0` to disable periodic refreshes. `MACRO_REFRESH_TIMEOUT` bounds the upstream request and defaults to 10 seconds. If an update request fails, it keeps using the saved macros in `robot.db`.
+
 ```html
 <img src="https://YOUR-RENDER-SERVICE/render?mode=r&amp;scene=baba%20is%20you&amp;share=1" alt="Rendered scene">
 ```

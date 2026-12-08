@@ -1,3 +1,4 @@
+-r renderer-requirements.txt
 git+https://github.com/Rapptz/asqlite
 quart
 quart-rate-limiter

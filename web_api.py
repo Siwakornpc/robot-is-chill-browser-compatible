@@ -12,6 +12,7 @@ from datetime import datetime
 from pathlib import Path
 
 from quart import Quart, Response, jsonify, redirect, request, send_from_directory
+from import_macros import refresh_public_macros, stored_macro_revision
 
 ROOT = Path(__file__).resolve().parent
 CACHE_DIR = ROOT / "cache"
@@ -25,6 +26,8 @@ RENDER_TIMEOUT = float(os.environ.get("RENDER_TIMEOUT", "60"))
 ALLOWED_ORIGIN = os.environ.get("ALLOWED_ORIGIN", "*")
 TRUST_PROXY = os.environ.get("TRUST_PROXY", "0") == "1"
 MAX_CONCURRENT = int(os.environ.get("MAX_CONCURRENT", "2"))
+MACRO_REFRESH_SECONDS = int(os.environ.get("MACRO_REFRESH_SECONDS", "3600"))
+MACRO_REFRESH_TIMEOUT = int(os.environ.get("MACRO_REFRESH_TIMEOUT", "10"))
 MAX_SCENE_LEN =  2 ** 22
 MAX_SCENE_LINES = 20
 MAX_FAILS_PER_MIN = 10
@@ -32,6 +35,10 @@ CACHE_MAX_FILES = 2000
 PUBLIC_RENDER_MAX_FILES = 2000
 
 app = Quart(__name__)
+macro_revision = ""
+last_macro_refresh = 0.0
+macro_refresh_lock = asyncio.Lock()
+macro_refresh_ready = asyncio.Event()
 cooldown: dict[str, float] = {}      # ip -> time of next allowed render
 failures: dict[str, deque] = {}      # ip -> timestamps of recent failed renders
 inflight: set[str] = set()
@@ -39,6 +46,49 @@ slots = asyncio.Semaphore(MAX_CONCURRENT)
 
 if not (ROOT / "robot.db").exists():
     print("WARNING: robot.db not found - run build_db.py first.", file=sys.stderr)
+
+async def refresh_macro_snapshot(force: bool = False):
+    global macro_revision, last_macro_refresh
+    db_path = ROOT / "robot.db"
+    async with macro_refresh_lock:
+        if not force and time.monotonic() - last_macro_refresh < MACRO_REFRESH_SECONDS:
+            return
+        try:
+            count, macro_revision = await asyncio.to_thread(
+                refresh_public_macros, db_path, timeout=MACRO_REFRESH_TIMEOUT
+            )
+            print(f"Loaded {count} public macros.", file=sys.stderr)
+        except Exception as exc:
+            print(f"WARNING: Could not refresh public macros: {exc}", file=sys.stderr)
+            try:
+                macro_revision = await asyncio.to_thread(stored_macro_revision, db_path)
+                print("Using the saved macro snapshot.", file=sys.stderr)
+            except Exception as fallback_exc:
+                macro_revision = "unavailable"
+                print(f"WARNING: Could not read the saved macro snapshot: {fallback_exc}", file=sys.stderr)
+        finally:
+            last_macro_refresh = time.monotonic()
+            macro_refresh_ready.set()
+
+@app.before_serving
+async def refresh_macros_on_startup():
+    global macro_revision
+    try:
+        macro_revision = await asyncio.to_thread(stored_macro_revision, ROOT / "robot.db")
+    except Exception as exc:
+        macro_revision = "unavailable"
+        print(f"WARNING: Could not read the saved macro snapshot: {exc}", file=sys.stderr)
+    app.add_background_task(refresh_macro_snapshot, force=True)
+
+@app.before_request
+async def refresh_macros_if_stale():
+    if request.endpoint not in ("index", "render_route") or MACRO_REFRESH_SECONDS <= 0:
+        return
+    if request.endpoint == "render_route" and not macro_refresh_ready.is_set():
+        await macro_refresh_ready.wait()
+    if not macro_refresh_ready.is_set() or time.monotonic() - last_macro_refresh < MACRO_REFRESH_SECONDS or inflight:
+        return
+    await refresh_macro_snapshot()
 
 def client_ip() -> str:
     if TRUST_PROXY:  # last entry = the one our own proxy appended
@@ -57,7 +107,7 @@ def error(status: int, message: str, retry_after: float | None = None):
 @app.after_request
 async def add_headers(resp):
     resp.headers["Access-Control-Allow-Origin"] = ALLOWED_ORIGIN
-    resp.headers["Access-Control-Allow-Methods"] = "GET, OPTIONS"
+    resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
     resp.headers["Access-Control-Allow-Headers"] = "Content-Type"
     resp.headers["Access-Control-Expose-Headers"] = "Retry-After, Server-Timing"
     resp.headers["X-Content-Type-Options"] = "nosniff"
@@ -120,20 +170,28 @@ async def public_render(filename: str):
     return response
 
 @app.get("/render")
+@app.post("/render")
 async def render_route():
-    mode = request.args.get("mode", "r")
-    scene = (request.args.get("scene") or "").strip()
-    share = request.args.get("share") == "1"
-    fresh = request.args.get("fresh") == "1" or (mode == "t" and scene == "2")
+    params = await request.get_json(silent=True) if request.method == "POST" else request.args
+    params = params if isinstance(params, dict) or request.method == "GET" else {}
+    mode = str(params.get("mode", "r")).lower()
+    mode = {"tile": "t", "text": "r", "rule": "r"}.get(mode, mode)
+    scene_value = params.get("scene")
+    scene = scene_value.strip() if isinstance(scene_value, str) else ""
+    share = params.get("share") is True or params.get("share") == "1"
+    fresh = (
+        params.get("fresh") is True or params.get("fresh") == "1"
+        or (mode == "t" and scene == "2")
+    )
 
     if mode not in ("t", "r"):
-        return error(400, "mode must be 't' (tile) or 'r' (text/rule).")
+        return error(400, "mode must be 'tile'/'t' or 'text'/'rule'/'r'.")
     if not scene:
         return error(400, "scene is empty.")
     if len(scene) > MAX_SCENE_LEN or scene.count("\n") >= MAX_SCENE_LINES:
         return error(400, f"scene is too long (max {MAX_SCENE_LEN} characters, {MAX_SCENE_LINES} lines).")
 
-    key = hashlib.sha256(f"{mode}\n{scene}".encode()).hexdigest()[:32]
+    key = hashlib.sha256(f"{mode}\n{macro_revision}\n{scene}".encode()).hexdigest()[:32]
 
     ip, now = client_ip(), time.time()
     if cooldown.get(ip, 0) > now:
