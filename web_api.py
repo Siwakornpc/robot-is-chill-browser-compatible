@@ -186,8 +186,6 @@ async def render_route():
 
     if mode not in ("t", "r"):
         return error(400, "mode must be 'tile'/'t' or 'text'/'rule'/'r'.")
-    if not scene:
-        return error(400, "scene is empty.")
     if len(scene) > MAX_SCENE_LEN or scene.count("\n") >= MAX_SCENE_LINES:
         return error(400, f"scene is too long (max {MAX_SCENE_LEN} characters, {MAX_SCENE_LINES} lines).")
 
