@@ -657,7 +657,9 @@ class LoadingCog(commands.Cog, name="Loading", command_attrs=dict(hidden=True)):
         replace(path / "Sprites", bot_path / "sprites" / "vanilla")
         shutil.copytree(path / "Sprites", bot_path / "sprites" / "vanilla", dirs_exist_ok=True)
         shutil.copytree(path / "Palettes", bot_path / "palettes" / "vanilla", dirs_exist_ok=True)
-        shutil.copy2(path / "merged.ttf", bot_path / "fonts" / "default.ttf")
+        default_font = bot_path / "fonts" / "default.ttf"
+        if not default_font.exists():
+            shutil.copy2(path / "merged.ttf", default_font)
         shutil.copy2(path / "Editor" / "editor_objectlist.lua", bot_path / "editor_objectlist.lua")
         shutil.copy2(path / "values.lua", bot_path / "values.lua")
         for world in glob(str(path / "Worlds" / "*")):
